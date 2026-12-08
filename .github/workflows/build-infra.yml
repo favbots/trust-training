@@ -1,0 +1,77 @@
+# build-infra — the anchor's own build of the `infra` image (SEC2E-AB; trust-training: SEC2E-TA).
+# Template: infra/anchor/render.sh fills favbots/immiops-training-mirror and writes .github/workflows/build-infra.yml of the anchor repository
+# (`trust`: FavSoftware/immiops-infra; `trust-training`: the bot's private training mirror).
+#
+# Trusted only as: event workflow_dispatch, on refs/heads/main of the anchor, started by the anchor account itself (the
+# repository owner), from this file. Its run_id goes into the anchor PR line (drill H). The token is read-only; this workflow
+# has no way to write `keys` or `floor`. Only GitHub's own actions, pinned by full commit SHA; no third-party action.
+# The commit must be an ancestor of main of favbots/immiops-training-mirror; exactly that commit is built (never a branch name), by
+# infra-image.py: Python standard library, no BuildKit (infra/image/SPEC.md).
+name: build-infra
+run-name: build-infra ${{ inputs.commit }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      commit:
+        description: full 40-hex commit of favbots/immiops-training-mirror to build
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-infra-${{ github.run_id }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && github.triggering_actor == github.repository_owner && github.actor == github.repository_owner
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Check the input (before any checkout or key)
+        env:
+          COMMIT: ${{ inputs.commit }}
+        run: |
+          [[ "$COMMIT" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::commit must be 40 lowercase hex"; exit 1; }
+
+      - name: Anchor (this repository, main)
+        # the run's own commit: the builder is the one of the workflow file this run started from, never a later tip of main
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ github.sha }}
+          path: anchor
+          persist-credentials: false
+
+      - name: favbots/immiops-training-mirror (main, full history, read-only deploy key)
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          repository: favbots/immiops-training-mirror
+          ref: refs/heads/main
+          fetch-depth: 0
+          path: infra
+          ssh-key: ${{ secrets.INFRA_READ_KEY }}
+          persist-credentials: false
+
+      - name: Build exactly the commit (refused unless an ancestor of main)
+        env:
+          COMMIT: ${{ inputs.commit }}
+          RUN_ID: ${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          tip=$(git -C infra rev-parse HEAD)
+          out=$(python3 -I anchor/tools/infra-image.py --repo infra --commit "$COMMIT" --ancestor-of "$tip")
+          printf '%s\n' "$out"
+          digest=$(printf '%s\n' "$out" | sed -n 's/^digest //p')
+          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "::error::no digest"; exit 1; }
+          {
+            echo "### infra image (anchor build)"
+            echo
+            echo "| commit | main tip | digest | run_id |"
+            echo "|---|---|---|---|"
+            echo "| \`$COMMIT\` | \`$tip\` | \`$digest\` | \`$RUN_ID\` |"
+            echo
+            echo "Anchor line: \`infra $digest <seq>\` (seq = current + 1), run_id $RUN_ID"
+          } >> "$GITHUB_STEP_SUMMARY"
